@@ -1,0 +1,83 @@
+name: pulselake
+
+services:
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:latest
+    container_name: pulselake-redpanda
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=512M
+      - --overprovisioned=true
+      - --node-id=0
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --pandaproxy-addr=internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr=internal://redpanda:8082,external://localhost:18082
+      - --schema-registry-addr=internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr=redpanda:33145
+      - --advertise-rpc-addr=redpanda:33145
+    ports:
+      - "19092:19092"
+      - "18081:18081"
+      - "18082:18082"
+      - "9644:9644"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - pulselake-net
+
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:latest
+    container_name: pulselake-console
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+      REDPANDA_ADMINAPI_ENABLED: "true"
+      REDPANDA_ADMINAPI_URLS: http://redpanda:9644
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - pulselake-net
+
+  spark:
+    image: apache/spark:3.5.5-java17-python3
+    container_name: pulselake-spark
+    profiles: ["spark"]
+    user: "0:0"
+    working_dir: /opt/pulselake
+    command: ["sleep", "infinity"]
+    environment:
+      HOME: /root
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      DELTA_BASE_PATH: /opt/pulselake/data/delta
+      DELTA_CHECKPOINT_PATH: /opt/pulselake/data/checkpoints
+      PYTHONPATH: /opt/pulselake
+    volumes:
+      - ./spark_jobs:/opt/pulselake/spark_jobs
+      - ./data:/opt/pulselake/data
+      - spark-ivy-cache:/root/.ivy2
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    networks:
+      - pulselake-net
+
+volumes:
+  redpanda-data:
+  spark-ivy-cache:
+
+networks:
+  pulselake-net:
+    driver: bridge

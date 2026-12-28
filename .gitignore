@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Environment variables
+.env
+.env.local
+
+# Delta Lake & local runtime data
+data/delta/*
+!data/delta/.gitkeep
+data/checkpoints/
+data/local_events/
+*.parquet
+*.duckdb
+*.duckdb.wal
+
+# Spark & Hadoop temporary artifacts
+spark-warehouse/
+metastore_db/
+derby.log
+.ivy2/
+
+# Logs
+*.log
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
