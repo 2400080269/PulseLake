@@ -1,4 +1,4 @@
-.PHONY: up spark-up topics health logs down reset
+.PHONY: up spark-up topics health logs down reset producer api dashboard benchmark test lint
 
 up:
 	docker compose up -d
@@ -23,3 +23,21 @@ down:
 
 reset:
 	docker compose --profile spark down -v
+
+producer:
+	python -m producer.event_generator
+
+api:
+	uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
+
+dashboard:
+	streamlit run dashboard/app.py --server.port 8501
+
+benchmark:
+	python scripts/benchmark.py
+
+test:
+	pytest
+
+lint:
+	ruff check .
