@@ -5,25 +5,25 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 import pytest
-from pyspark.sql import SparkSession
-from pyspark.sql import functions as F
-from pyspark.sql.types import LongType, StringType, StructField, StructType, TimestampType
 
-from spark_jobs.bronze_ingest import build_bronze_dataframe
-from spark_jobs.gold_aggregations import compute_gold_metrics
-from spark_jobs.silver_transform import split_silver_and_quarantine
-from spark_jobs.spark_session import build_spark_session
+if TYPE_CHECKING:
+    from pyspark.sql import SparkSession
 
 
 @pytest.fixture(scope="module")
 def spark() -> Iterator[SparkSession]:
     """Create a local SparkSession for Medallion transformation tests."""
+    pytest.importorskip("pyspark")
+    from spark_jobs.spark_session import build_spark_session
+
     session = build_spark_session(
         app_name="PulseLake-Tests",
         master="local[2]",
         include_kafka=False,
+        include_delta=False,
     )
     yield session
     session.stop()
@@ -48,6 +48,8 @@ def _raw_event(**overrides: object) -> str:
 
 
 def test_bronze_ingest_transform_attaches_metadata(spark: SparkSession) -> None:
+    from spark_jobs.bronze_ingest import build_bronze_dataframe
+
     raw_df = spark.createDataFrame(
         [(_raw_event(),), ("   ",)],
         ["value"],
@@ -65,6 +67,10 @@ def test_bronze_ingest_transform_attaches_metadata(spark: SparkSession) -> None:
 def test_silver_routes_invalid_records_to_quarantine_and_deduplicates(
     spark: SparkSession,
 ) -> None:
+    from pyspark.sql.types import StringType, StructField, StructType, TimestampType
+
+    from spark_jobs.silver_transform import split_silver_and_quarantine
+
     schema = StructType(
         [
             StructField("raw_payload", StringType(), True),
@@ -114,6 +120,11 @@ def test_silver_routes_invalid_records_to_quarantine_and_deduplicates(
 
 
 def test_gold_computes_windowed_metrics_and_payment_spikes(spark: SparkSession) -> None:
+    from pyspark.sql import functions as F
+    from pyspark.sql.types import LongType, StringType, StructField, StructType
+
+    from spark_jobs.gold_aggregations import compute_gold_metrics
+
     schema = StructType(
         [
             StructField("event_id", StringType(), False),

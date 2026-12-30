@@ -28,7 +28,7 @@ def _seed_delta_tables(delta_base: Path) -> None:
                 type=pa.timestamp("us", tz="UTC"),
             ),
             "window_end": pa.array(
-                [prev, now, prev, now + timedelta(minutes=1)],
+                [prev, now, now, now + timedelta(minutes=1)],
                 type=pa.timestamp("us", tz="UTC"),
             ),
             "category": ["Electronics", "Electronics", "Fashion", "Fashion"],

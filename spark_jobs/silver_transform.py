@@ -46,15 +46,25 @@ RAW_EVENT_SCHEMA = StructType(
         StructField("country", StringType(), True),
         StructField("device", StringType(), True),
         StructField("event_timestamp", StringType(), True),
+        StructField("_corrupt_record", StringType(), True),
     ]
 )
 
 
 def parse_bronze_events(bronze_df: DataFrame) -> DataFrame:
     """Parse JSON payloads from Bronze into typed event columns."""
-    parsed = bronze_df.withColumn("_parsed", F.from_json(F.col("raw_payload"), RAW_EVENT_SCHEMA))
+    parsed = bronze_df.withColumn(
+        "_parsed",
+        F.from_json(
+            F.col("raw_payload"),
+            RAW_EVENT_SCHEMA,
+            options={"mode": "PERMISSIVE", "columnNameOfCorruptRecord": "_corrupt_record"},
+        ),
+    )
     return parsed.select(
-        F.col("_parsed").isNotNull().alias("_parse_ok"),
+        (F.col("_parsed").isNotNull() & F.col("_parsed._corrupt_record").isNull()).alias(
+            "_parse_ok"
+        ),
         F.col("_parsed.event_id").alias("event_id"),
         F.col("_parsed.session_id").alias("session_id"),
         F.col("_parsed.user_id").alias("user_id"),

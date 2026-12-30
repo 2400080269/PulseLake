@@ -39,4 +39,14 @@ jobs:
           SPARK_UI_ENABLED: "false"
           PYSPARK_PYTHON: python
           PYSPARK_DRIVER_PYTHON: python
+          JDK_JAVA_OPTIONS: >-
+            --add-opens=java.base/java.lang=ALL-UNNAMED
+            --add-opens=java.base/java.lang.invoke=ALL-UNNAMED
+            --add-opens=java.base/java.lang.reflect=ALL-UNNAMED
+            --add-opens=java.base/java.io=ALL-UNNAMED
+            --add-opens=java.base/java.net=ALL-UNNAMED
+            --add-opens=java.base/java.nio=ALL-UNNAMED
+            --add-opens=java.base/java.util=ALL-UNNAMED
+            --add-opens=java.base/java.util.concurrent=ALL-UNNAMED
+            --add-exports=java.base/sun.nio.ch=ALL-UNNAMED
         run: pytest

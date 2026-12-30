@@ -17,6 +17,17 @@ DEFAULT_KAFKA_BOOTSTRAP_SERVERS = "localhost:19092"
 DEFAULT_TOPIC = "ecommerce_events"
 DEFAULT_DELTA_BASE_PATH = Path("data/delta")
 DEFAULT_CHECKPOINT_BASE_PATH = Path("data/checkpoints")
+JAVA_OPENS_FLAGS = (
+    "--add-opens=java.base/java.lang=ALL-UNNAMED "
+    "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED "
+    "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED "
+    "--add-opens=java.base/java.io=ALL-UNNAMED "
+    "--add-opens=java.base/java.net=ALL-UNNAMED "
+    "--add-opens=java.base/java.nio=ALL-UNNAMED "
+    "--add-opens=java.base/java.util=ALL-UNNAMED "
+    "--add-opens=java.base/java.util.concurrent=ALL-UNNAMED "
+    "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"
+)
 
 
 def get_kafka_bootstrap_servers() -> str:
@@ -51,22 +62,35 @@ def build_spark_session(
     app_name: str,
     master: str | None = None,
     include_kafka: bool = True,
+    include_delta: bool = True,
     extra_configs: dict[str, str] | None = None,
 ) -> SparkSession:
     """Build a SparkSession configured for Delta Lake and optional Kafka streaming."""
-    packages = [DELTA_PACKAGE]
+    os.environ.setdefault("JDK_JAVA_OPTIONS", JAVA_OPENS_FLAGS)
+
+    packages: list[str] = []
+    if include_delta:
+        packages.append(DELTA_PACKAGE)
     if include_kafka:
         packages.append(KAFKA_PACKAGE)
 
-    builder = (
-        SparkSession.builder.appName(app_name)
-        .config("spark.jars.packages", ",".join(packages))
-        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
-        .config(
+    builder = SparkSession.builder.appName(app_name)
+    if packages:
+        builder = builder.config("spark.jars.packages", ",".join(packages))
+    if include_delta:
+        builder = builder.config(
+            "spark.sql.extensions",
+            "io.delta.sql.DeltaSparkSessionExtension",
+        ).config(
             "spark.sql.catalog.spark_catalog",
             "org.apache.spark.sql.delta.catalog.DeltaCatalog",
         )
-        .config("spark.sql.shuffle.partitions", os.getenv("SPARK_SHUFFLE_PARTITIONS", "4"))
+
+    builder = (
+        builder.config(
+            "spark.sql.shuffle.partitions",
+            os.getenv("SPARK_SHUFFLE_PARTITIONS", "4"),
+        )
         .config("spark.sql.streaming.forceDeleteTempCheckpointLocation", "true")
         .config("spark.ui.enabled", os.getenv("SPARK_UI_ENABLED", "false"))
         .config("spark.driver.memory", os.getenv("SPARK_DRIVER_MEMORY", "1g"))
