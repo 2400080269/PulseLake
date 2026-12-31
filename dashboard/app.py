@@ -12,8 +12,10 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-DEFAULT_API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000")
+DEFAULT_LOCAL_API_URL = "http://localhost:8000"
 DEFAULT_REFRESH_SEC = int(os.getenv("DASHBOARD_REFRESH_SEC", "5"))
+API_TIMEOUT_SEC = max(60.0, float(os.getenv("API_TIMEOUT_SEC", "65")))
+WAKING_HTTP_CODES = {502, 503, 504}
 
 PRESET_QUESTIONS: tuple[str, ...] = (
     "Why did cart abandonment spike?",
@@ -53,6 +55,11 @@ DARK_CSS = """
         color: #34D399;
         border: 1px solid rgba(52, 211, 153, 0.4);
     }
+    .status-waking {
+        background-color: rgba(245, 158, 11, 0.18);
+        color: #FBBF24;
+        border: 1px solid rgba(251, 191, 36, 0.4);
+    }
     .status-offline {
         background-color: rgba(239, 68, 68, 0.18);
         color: #F87171;
@@ -62,26 +69,62 @@ DARK_CSS = """
 """
 
 
+def resolve_api_base_url() -> str:
+    """Resolve API_BASE_URL from st.secrets first, then env var, then localhost fallback."""
+    try:
+        secret_val = st.secrets.get("API_BASE_URL")
+        if isinstance(secret_val, str) and secret_val.strip():
+            return secret_val.strip().rstrip("/")
+    except Exception:
+        pass
+
+    env_val = os.getenv("API_BASE_URL", "").strip()
+    if env_val:
+        return env_val.rstrip("/")
+    return DEFAULT_LOCAL_API_URL
+
+
+def fetch_json_status(
+    api_base: str,
+    endpoint: str,
+    params: dict[str, Any] | None = None,
+    timeout_sec: float = API_TIMEOUT_SEC,
+) -> tuple[dict[str, Any] | None, str]:
+    """GET JSON payload from FastAPI backend, classifying cold-start vs offline errors."""
+    url = f"{api_base.rstrip('/')}{endpoint}"
+    timeout = httpx.Timeout(timeout_sec, connect=min(timeout_sec, 30.0))
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.get(url, params=params)
+            if resp.status_code in WAKING_HTTP_CODES:
+                return None, "waking"
+            resp.raise_for_status()
+            return resp.json(), "ok"
+    except (httpx.TimeoutException, httpx.ConnectError):
+        return None, "waking"
+    except httpx.HTTPError:
+        return None, "offline"
+
+
 def fetch_json(
     api_base: str,
     endpoint: str,
     params: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """GET JSON payload from FastAPI backend, returning None if unreachable."""
-    url = f"{api_base.rstrip('/')}{endpoint}"
-    try:
-        with httpx.Client(timeout=5.0) as client:
-            resp = client.get(url, params=params)
-            resp.raise_for_status()
-            return resp.json()
-    except httpx.HTTPError:
-        return None
+    data, _ = fetch_json_status(api_base, endpoint, params=params)
+    return data
 
 
-def post_ai_question(api_base: str, question: str) -> dict[str, Any]:
+def post_ai_question(
+    api_base: str,
+    question: str,
+    timeout_sec: float = API_TIMEOUT_SEC,
+) -> dict[str, Any]:
     """Send a natural language question to the FastAPI AI Copilot endpoint."""
     url = f"{api_base.rstrip('/')}/api/ai/ask"
-    with httpx.Client(timeout=30.0) as client:
+    timeout = httpx.Timeout(timeout_sec, connect=min(timeout_sec, 30.0))
+    with httpx.Client(timeout=timeout) as client:
         resp = client.post(url, json={"question": question})
         resp.raise_for_status()
         return resp.json()
@@ -99,13 +142,24 @@ def _style_plotly(fig: go.Figure, title: str) -> go.Figure:
     return fig
 
 
-def render_kpi_row(overview: dict[str, Any] | None, api_base: str) -> None:
+def render_kpi_row(
+    overview: dict[str, Any] | None,
+    api_base: str,
+    status: str = "ok",
+) -> None:
     """Render top-level executive KPI cards."""
     if overview is None:
-        st.error(
-            f"Cannot reach FastAPI backend at `{api_base}`. "
-            "Start it with `uvicorn api.main:app --port 8000` or `.\\run.ps1 api`."
-        )
+        if status == "waking":
+            st.info(
+                f"PulseLake API at `{api_base}` is waking up (Render free-tier cold starts can "
+                "take up to 60s). Hang tight—data will appear automatically once ready.",
+                icon="⏳",
+            )
+        else:
+            st.error(
+                f"Cannot reach FastAPI backend at `{api_base}`. "
+                "Verify the API URL or start it locally with `.\\run.ps1 api`."
+            )
         return
 
     cols = st.columns(5)
@@ -129,13 +183,13 @@ def render_live_analytics(
 ) -> None:
     """Render live revenue trend, top categories, and conversion funnel charts."""
     if overview is None or categories_data is None:
-        st.info("Waiting for FastAPI backend connection...")
+        st.info("Waiting for PulseLake API response (cold starts may take up to 60s)...")
         return
 
     if not categories_data.get("has_data"):
         st.info(
-            "Waiting for Gold Delta metrics. Start the producer and Spark Medallion jobs "
-            "(or run `python -m producer.event_generator --local-file` + Spark `--once`)."
+            "Connected to PulseLake API, waiting for Gold Delta metrics. Run the producer and "
+            "Medallion pipeline to stream events into Delta Lake."
         )
         return
 
@@ -199,7 +253,7 @@ def render_live_analytics(
 def render_data_quality(quarantine_data: dict[str, Any] | None) -> None:
     """Render Silver Quarantine failure breakdown and recent invalid records table."""
     if quarantine_data is None:
-        st.info("Waiting for FastAPI backend connection...")
+        st.info("Waiting for PulseLake API response (cold starts may take up to 60s)...")
         return
 
     if not quarantine_data.get("has_data"):
@@ -277,10 +331,24 @@ def render_ai_copilot(api_base: str) -> None:
 
     active_question = selected_preset or (custom_question.strip() if submitted else "")
     if active_question:
-        with st.spinner("Querying Delta Lake via DuckDB..."):
+        with st.spinner("Querying Delta Lake via DuckDB (waking API if cold)..."):
             try:
                 answer = post_ai_question(api_base, active_question)
                 st.session_state.copilot_messages.insert(0, answer)
+            except httpx.TimeoutException:
+                st.info(
+                    "The API is still spinning up from a cold start. Please retry in a few "
+                    "seconds.",
+                    icon="⏳",
+                )
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in WAKING_HTTP_CODES:
+                    st.info(
+                        "PulseLake API is waking up on Render. Please retry shortly.",
+                        icon="⏳",
+                    )
+                else:
+                    st.error(f"AI Copilot returned HTTP {exc.response.status_code}.")
             except httpx.HTTPError as exc:
                 st.error(f"AI Copilot request failed: {exc}")
 
@@ -329,11 +397,13 @@ def main() -> None:
     )
     st.markdown(DARK_CSS, unsafe_allow_html=True)
 
+    default_api_url = resolve_api_base_url()
+
     with st.sidebar:
         st.title("⚡ PulseLake")
         st.caption("Real-Time E-Commerce Lakehouse")
 
-        api_base = st.text_input("FastAPI Endpoint", value=DEFAULT_API_BASE_URL)
+        api_base = st.text_input("FastAPI Endpoint", value=default_api_url)
         auto_refresh = st.toggle("Auto-refresh (5s)", value=True)
         refresh_sec = st.slider(
             "Refresh interval (sec)",
@@ -350,28 +420,41 @@ def main() -> None:
             step=5,
         )
 
-        health_data = fetch_json(api_base, "/health")
+        with st.spinner("Checking API health..."):
+            health_data, health_status = fetch_json_status(api_base, "/health")
+
         if health_data and health_data.get("status") == "ok":
             st.markdown(
                 '<span class="status-pill status-online">● API Connected</span>',
                 unsafe_allow_html=True,
             )
             st.caption(
+                f"Env: {health_data.get('environment', 'unknown')} | "
                 f"Gold rows: {health_data.get('gold_rows', 0)} | "
-                f"Quarantine rows: {health_data.get('quarantine_rows', 0)}"
+                f"Quarantine: {health_data.get('quarantine_rows', 0)}"
             )
+        elif health_status == "waking":
+            st.markdown(
+                '<span class="status-pill status-waking">● API Waking Up</span>',
+                unsafe_allow_html=True,
+            )
+            st.caption("Render free tier is spinning up (up to 60s on first load).")
         else:
             st.markdown(
                 '<span class="status-pill status-offline">● API Offline</span>',
                 unsafe_allow_html=True,
             )
-            st.caption("Start FastAPI with `.\\run.ps1 api`.")
+            st.caption("Verify endpoint URL or run `.\\run.ps1 api` locally.")
 
     st.title("PulseLake Executive Analytics")
 
     def _kpis() -> None:
-        overview = fetch_json(api_base, "/api/metrics/overview", {"minutes": lookback_minutes})
-        render_kpi_row(overview, api_base)
+        overview, status = fetch_json_status(
+            api_base,
+            "/api/metrics/overview",
+            {"minutes": lookback_minutes},
+        )
+        render_kpi_row(overview, api_base, status=status)
 
     _run_with_optional_refresh(_kpis, auto_refresh, refresh_sec)
 
