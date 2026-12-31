@@ -30,7 +30,10 @@ def get_repository(
     settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> LakehouseRepository:
     """Provide a LakehouseRepository bound to configured Delta Lake path."""
-    return LakehouseRepository(delta_base_path=settings.delta_base_path)
+    return LakehouseRepository(
+        delta_base_path=settings.delta_base_path,
+        settings=settings,
+    )
 
 
 def get_copilot(
@@ -54,19 +57,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = cfg
 
+    origins = cfg.cors_origin_list()
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=cfg.cors_origin_list(),
-        allow_credentials=True,
-        allow_methods=["*"],
+        allow_origins=origins,
+        allow_credentials=(origins != ["*"]),
+        allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["*"],
     )
 
     @app.get("/health", response_model=HealthResponse, tags=["Health"])
     def health(
         repo: Annotated[LakehouseRepository, Depends(get_repository)],
+        settings: Annotated[Settings, Depends(get_app_settings)],
     ) -> HealthResponse:
-        return repo.get_health()
+        return repo.get_health(environment=settings.env)
 
     @app.get(
         "/api/metrics/overview",

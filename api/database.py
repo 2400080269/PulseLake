@@ -13,6 +13,12 @@ from typing import Any
 import duckdb
 from deltalake import DeltaTable
 
+from api.config import (
+    Settings,
+    get_process_rss_mb,
+    is_remote_uri,
+    join_lakehouse_path,
+)
 from api.schemas import (
     CategoriesResponse,
     CategoryMetric,
@@ -154,53 +160,79 @@ def _serialize_value(value: Any) -> Any:
 class LakehouseRepository:
     """Queries Gold and Quarantine Delta tables via DuckDB and delta-rs."""
 
-    def __init__(self, delta_base_path: str | Path = Path("data/delta")) -> None:
-        self.delta_base_path = Path(delta_base_path)
-        self.gold_metrics_path = self.delta_base_path / "gold" / "metrics"
-        self.quarantine_path = self.delta_base_path / "quarantine"
+    def __init__(
+        self,
+        delta_base_path: str | Path = "data/delta",
+        settings: Settings | None = None,
+    ) -> None:
+        self.settings = settings
+        self.delta_base_path = str(delta_base_path)
+        self.gold_metrics_path = join_lakehouse_path(self.delta_base_path, "gold", "metrics")
+        self.quarantine_path = join_lakehouse_path(self.delta_base_path, "quarantine")
+        self.memory_limit = settings.duckdb_memory_limit if settings else "256MB"
+        self.threads = settings.duckdb_threads if settings else 2
+        self.preserve_insertion_order = (
+            settings.duckdb_preserve_insertion_order if settings else False
+        )
+        self._storage_options = settings.s3_storage_options() if settings else {}
 
     @staticmethod
-    def _delta_table_exists(path: Path) -> bool:
-        return (path / "_delta_log").is_dir()
+    def _delta_table_exists(location: str) -> bool:
+        if is_remote_uri(location):
+            return True
+        return (Path(location) / "_delta_log").is_dir()
 
     def _register_delta_or_empty(
         self,
         con: duckdb.DuckDBPyConnection,
         table_name: str,
-        path: Path,
+        location: str,
         empty_ddl: str,
     ) -> bool:
-        if not self._delta_table_exists(path):
+        if not self._delta_table_exists(location):
             con.execute(empty_ddl)
             return False
 
         try:
-            dt = DeltaTable(str(path))
+            storage_opts = self._storage_options or None
+            dt = DeltaTable(location, storage_options=storage_opts)
             arrow_dataset = dt.to_pyarrow_dataset()
             con.register(table_name, arrow_dataset)
             return True
         except Exception as exc:
             logger.warning(
-                "Falling back to DuckDB delta_scan for '%s' (%s): %s",
+                "Could not open Delta table '%s' via delta-rs (%s): %s",
                 table_name,
-                path,
+                location,
                 exc,
             )
-            try:
-                con.execute("INSTALL delta; LOAD delta;")
-                posix_path = path.resolve().as_posix().replace("'", "''")
-                con.execute(
-                    f"CREATE OR REPLACE VIEW {table_name} "
-                    f"AS SELECT * FROM delta_scan('{posix_path}');"
-                )
-                return True
-            except Exception as scan_exc:
-                logger.warning("Could not read Delta table '%s': %s", table_name, scan_exc)
-                con.execute(empty_ddl)
-                return False
+            if not is_remote_uri(location):
+                try:
+                    con.execute("INSTALL delta; LOAD delta;")
+                    posix_path = Path(location).resolve().as_posix().replace("'", "''")
+                    con.execute(
+                        f"CREATE OR REPLACE VIEW {table_name} "
+                        f"AS SELECT * FROM delta_scan('{posix_path}');"
+                    )
+                    return True
+                except Exception as scan_exc:
+                    logger.warning(
+                        "Fallback delta_scan failed for '%s': %s",
+                        table_name,
+                        scan_exc,
+                    )
+            con.execute(empty_ddl)
+            return False
+
+    def _configure_duckdb(self, con: duckdb.DuckDBPyConnection) -> None:
+        preserve = "true" if self.preserve_insertion_order else "false"
+        con.execute(f"SET memory_limit='{self.memory_limit}';")
+        con.execute(f"SET threads={int(self.threads)};")
+        con.execute(f"SET preserve_insertion_order={preserve};")
 
     def _connect(self) -> tuple[duckdb.DuckDBPyConnection, dict[str, bool]]:
         con = duckdb.connect(database=":memory:")
+        self._configure_duckdb(con)
         gold_ok = self._register_delta_or_empty(
             con,
             "gold_metrics",
@@ -215,17 +247,20 @@ class LakehouseRepository:
         )
         return con, {"gold_metrics": gold_ok, "quarantine": quarantine_ok}
 
-    def get_health(self) -> HealthResponse:
-        """Return Delta table readiness and row counts."""
+    def get_health(self, environment: str | None = None) -> HealthResponse:
+        """Return Delta table readiness, row counts, environment, and RSS memory."""
         con, tables = self._connect()
         try:
             gold_rows = con.execute("SELECT COUNT(*) FROM gold_metrics").fetchone()[0]
             quarantine_rows = con.execute("SELECT COUNT(*) FROM quarantine").fetchone()[0]
+            env_name = environment or (self.settings.env if self.settings else "development")
             return HealthResponse(
                 status="ok",
                 tables_available=tables,
                 gold_rows=int(gold_rows),
                 quarantine_rows=int(quarantine_rows),
+                environment=env_name,
+                memory_rss_mb=get_process_rss_mb(),
                 timestamp=datetime.now(UTC),
             )
         finally:

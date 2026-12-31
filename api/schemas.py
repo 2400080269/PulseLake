@@ -9,12 +9,14 @@ from pydantic import BaseModel, Field
 
 
 class HealthResponse(BaseModel):
-    """Service and lakehouse table readiness payload."""
+    """Service, lakehouse table readiness, and runtime memory payload."""
 
     status: str
     tables_available: dict[str, bool]
     gold_rows: int
     quarantine_rows: int
+    environment: str
+    memory_rss_mb: float
     timestamp: datetime
 
 

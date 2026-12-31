@@ -1,12 +1,91 @@
-"""Configuration settings for the PulseLake FastAPI serving layer."""
+"""Configuration settings and stdlib runtime metrics for PulseLake API."""
 
 from __future__ import annotations
 
+import ctypes
+import os
+import re
+import sys
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+REMOTE_URI_PREFIXES: tuple[str, ...] = ("s3://", "s3a://", "abfs://", "gs://")
+MEMORY_LIMIT_RE = re.compile(r"^\d+(?:KB|MB|GB|KiB|MiB|GiB)$", re.IGNORECASE)
+
+
+def is_remote_uri(location: str | Path) -> bool:
+    """Return True when `location` points to cloud object storage (e.g. s3://)."""
+    return str(location).strip().lower().startswith(REMOTE_URI_PREFIXES)
+
+
+def join_lakehouse_path(base: str | Path, *parts: str) -> str:
+    """Join table path segments cleanly for both local filesystems and S3 URIs."""
+    base_str = str(base).strip()
+    if is_remote_uri(base_str):
+        cleaned = "/".join(part.strip("/") for part in parts if part)
+        return f"{base_str.rstrip('/')}/{cleaned}" if cleaned else base_str.rstrip("/")
+    return str(Path(base_str).joinpath(*parts))
+
+
+def get_process_rss_mb() -> float:
+    """Return current process RSS memory usage in MB using Python stdlib only."""
+    if sys.platform.startswith("linux"):
+        proc_status = Path("/proc/self/status")
+        if proc_status.is_file():
+            for line in proc_status.read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return round(int(parts[1]) / 1024.0, 2)
+
+    if sys.platform == "win32":
+        try:
+            class _ProcessMemoryCounters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel32.K32GetProcessMemoryInfo.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_ProcessMemoryCounters),
+                ctypes.c_ulong,
+            ]
+            kernel32.K32GetProcessMemoryInfo.restype = ctypes.c_int
+
+            counters = _ProcessMemoryCounters()
+            counters.cb = ctypes.sizeof(counters)
+            handle = kernel32.GetCurrentProcess()
+            if kernel32.K32GetProcessMemoryInfo(
+                handle,
+                ctypes.byref(counters),
+                counters.cb,
+            ):
+                return round(counters.WorkingSetSize / (1024.0 * 1024.0), 2)
+        except Exception:
+            return 0.0
+
+    if os.name == "posix":
+        import resource
+
+        usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
+        return round(usage / divisor, 2)
+
+    return 0.0
 
 
 class Settings(BaseSettings):
@@ -16,15 +95,36 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=True,
     )
 
-    app_env: str = Field(default="local")
+    env: str = Field(
+        default="development",
+        validation_alias=AliasChoices("ENV", "APP_ENV", "env"),
+    )
     log_level: str = Field(default="INFO")
-    delta_base_path: Path = Field(default=Path("data/delta"))
-    cors_origins: str = Field(
-        default="http://localhost:8501,http://127.0.0.1:8501,http://localhost:3000"
+    delta_base_path: str = Field(
+        default="data/delta",
+        validation_alias=AliasChoices("DELTA_BASE_PATH", "delta_base_path"),
+    )
+    allowed_origins: str = Field(
+        default="",
+        validation_alias=AliasChoices("ALLOWED_ORIGINS", "CORS_ORIGINS", "allowed_origins"),
     )
 
+    # DuckDB 512MB Render free-tier safeguards
+    duckdb_memory_limit: str = Field(default="256MB")
+    duckdb_threads: int = Field(default=2, ge=1, le=16)
+    duckdb_preserve_insertion_order: bool = Field(default=False)
+
+    # S3-compatible object storage credentials (AWS S3 / Cloudflare R2 / Supabase Storage)
+    aws_access_key_id: str = Field(default="")
+    aws_secret_access_key: str = Field(default="")
+    aws_endpoint_url: str = Field(default="")
+    aws_region: str = Field(default="us-east-1")
+    aws_allow_http: bool = Field(default=False)
+
+    # AI Analytics Copilot
     ai_provider: str = Field(default="fallback")
     gemini_api_key: str = Field(default="")
     gemini_model: str = Field(default="gemini-2.5-flash")
@@ -32,10 +132,44 @@ class Settings(BaseSettings):
     openrouter_model: str = Field(default="openai/gpt-4o-mini")
     ai_timeout_sec: float = Field(default=20.0)
 
+    @field_validator("delta_base_path", mode="before")
+    @classmethod
+    def _coerce_delta_base_path(cls, value: str | Path) -> str:
+        return str(value)
+
+    @field_validator("duckdb_memory_limit")
+    @classmethod
+    def _validate_memory_limit(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not MEMORY_LIMIT_RE.match(cleaned):
+            raise ValueError(
+                f"Invalid DUCKDB_MEMORY_LIMIT '{value}'. Expected e.g. '256MB' or '1GB'."
+            )
+        return cleaned
+
     def cors_origin_list(self) -> list[str]:
-        """Parse comma-separated CORS origins."""
-        origins = [item.strip() for item in self.cors_origins.split(",") if item.strip()]
-        return origins or ["*"]
+        """Parse ALLOWED_ORIGINS; allow '*' only when ENV=development and unset."""
+        origins = [item.strip() for item in self.allowed_origins.split(",") if item.strip()]
+        if origins:
+            return origins
+        if self.env.strip().lower() == "development":
+            return ["*"]
+        return []
+
+    def s3_storage_options(self) -> dict[str, str]:
+        """Build deltalake storage_options from env-injected S3/R2 credentials."""
+        options: dict[str, str] = {}
+        if self.aws_access_key_id.strip():
+            options["AWS_ACCESS_KEY_ID"] = self.aws_access_key_id.strip()
+        if self.aws_secret_access_key.strip():
+            options["AWS_SECRET_ACCESS_KEY"] = self.aws_secret_access_key.strip()
+        if self.aws_endpoint_url.strip():
+            options["AWS_ENDPOINT_URL"] = self.aws_endpoint_url.strip()
+        if self.aws_region.strip():
+            options["AWS_REGION"] = self.aws_region.strip()
+        if self.aws_allow_http or self.aws_endpoint_url.strip().lower().startswith("http://"):
+            options["AWS_ALLOW_HTTP"] = "true"
+        return options
 
 
 @lru_cache(maxsize=1)
