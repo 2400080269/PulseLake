@@ -198,6 +198,18 @@ class LakehouseRepository:
             storage_opts = (
                 (self._storage_options or None) if is_remote_uri(location) else None
             )
+            opts_view = storage_opts or {}
+            logger.info(
+                "Opening DeltaTable uri=%r keys=%s endpoint=%r region=%r "
+                "virtual_hosted=%r access_key_len=%d secret_key_len=%d",
+                location,
+                sorted(opts_view.keys()),
+                opts_view.get("AWS_ENDPOINT_URL"),
+                opts_view.get("AWS_REGION"),
+                opts_view.get("AWS_VIRTUAL_HOSTED_STYLE_REQUEST"),
+                len(opts_view.get("AWS_ACCESS_KEY_ID", "")),
+                len(opts_view.get("AWS_SECRET_ACCESS_KEY", "")),
+            )
             dt = DeltaTable(location, storage_options=storage_opts)
             arrow_dataset = dt.to_pyarrow_dataset()
             con.register(table_name, arrow_dataset)
