@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 from datetime import UTC, date, datetime
@@ -199,11 +200,12 @@ class LakehouseRepository:
                 (self._storage_options or None) if is_remote_uri(location) else None
             )
             opts_view = storage_opts or {}
-            logger.info(
-                "Opening DeltaTable uri=%r keys=%s endpoint=%r region=%r "
+            logger.warning(
+                "Opening DeltaTable uri=%r keys=%s aws_env_keys=%s endpoint=%r region=%r "
                 "virtual_hosted=%r access_key_len=%d secret_key_len=%d",
                 location,
                 sorted(opts_view.keys()),
+                [k for k in sorted(os.environ) if k.startswith("AWS_")],
                 opts_view.get("AWS_ENDPOINT_URL"),
                 opts_view.get("AWS_REGION"),
                 opts_view.get("AWS_VIRTUAL_HOSTED_STYLE_REQUEST"),
