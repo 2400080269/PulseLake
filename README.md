@@ -75,9 +75,10 @@ All rejected records are persisted to `data/delta/quarantine` and surfaced live 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 Copy-Item .env.example .env
 ```
+*(Production API container builds use the slim, pinned `requirements.txt` + `Dockerfile`.)*
 
 ### 2. Start Redpanda + Optional Dockerized Spark
 ```powershell

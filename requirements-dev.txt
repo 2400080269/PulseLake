@@ -1,0 +1,11 @@
+-r requirements.txt
+
+# Streaming pipeline, producer, dashboard & CI tooling
+pyspark==3.5.5
+delta-spark==3.3.2
+kafka-python==3.0.13
+Faker==40.83.0
+streamlit==1.69.0
+plotly==7.3.0
+pytest==9.2.0
+ruff==0.17.8
