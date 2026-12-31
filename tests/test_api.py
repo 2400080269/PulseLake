@@ -244,24 +244,38 @@ def test_duckdb_resource_limits_enforced(tmp_path: Path) -> None:
         con.close()
 
 
-def test_s3_uri_and_unreachable_delta_degrade_gracefully() -> None:
+def test_s3_uri_and_unreachable_delta_degrade_gracefully(tmp_path: Path) -> None:
+    local_settings = Settings(
+        _env_file=None,
+        delta_base_path=tmp_path,
+        aws_access_key_id="ignored-for-local",
+    )
+    assert local_settings.s3_storage_options() == {}
+
     settings = Settings(
         _env_file=None,
         env="production",
-        delta_base_path="s3://pulselake-bucket/delta",
-        aws_access_key_id="demo-key",
-        aws_secret_access_key="demo-secret",
-        aws_endpoint_url="https://demo.r2.cloudflarestorage.com",
-        aws_region="auto",
+        delta_base_path=' "s3://pulselake-bucket/delta/" ',
+        aws_access_key_id='  "demo-key"  ',
+        aws_secret_access_key="  'demo-secret' ",
+        aws_endpoint_url='  "https://demo.supabase.co/storage/v1/s3/"  ',
+        aws_region="   ",
     )
     assert join_lakehouse_path(settings.delta_base_path, "gold", "metrics") == (
         "s3://pulselake-bucket/delta/gold/metrics"
     )
     opts = settings.s3_storage_options()
-    assert opts["AWS_ACCESS_KEY_ID"] == "demo-key"
-    assert opts["AWS_ENDPOINT_URL"] == "https://demo.r2.cloudflarestorage.com"
+    assert opts == {
+        "AWS_ACCESS_KEY_ID": "demo-key",
+        "AWS_SECRET_ACCESS_KEY": "demo-secret",
+        "AWS_ENDPOINT_URL": "https://demo.supabase.co/storage/v1/s3",
+        "AWS_REGION": "eu-west-2",
+        "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
+        "AWS_EC2_METADATA_DISABLED": "true",
+        "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
+    }
 
-    with patch("api.database.DeltaTable", side_effect=OSError("S3 unreachable")):
+    with patch("api.database.DeltaTable", side_effect=BaseException("InvalidUri panic")) as dt_mock:
         app = create_app(settings)
         client = TestClient(app)
 
@@ -269,6 +283,10 @@ def test_s3_uri_and_unreachable_delta_degrade_gracefully() -> None:
         assert health.status_code == 200
         assert health.json()["tables_available"] == {"gold_metrics": False, "quarantine": False}
         assert health.json()["environment"] == "production"
+        dt_mock.assert_any_call(
+            "s3://pulselake-bucket/delta/gold/metrics",
+            storage_options=opts,
+        )
 
         assert client.get("/api/metrics/overview").status_code == 200
         assert client.get("/api/metrics/categories").status_code == 200

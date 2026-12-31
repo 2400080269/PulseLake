@@ -16,14 +16,19 @@ REMOTE_URI_PREFIXES: tuple[str, ...] = ("s3://", "s3a://", "abfs://", "gs://")
 MEMORY_LIMIT_RE = re.compile(r"^\d+(?:KB|MB|GB|KiB|MiB|GiB)$", re.IGNORECASE)
 
 
+def clean_env_str(value: str | Path) -> str:
+    """Strip surrounding whitespace and accidental quotes from env values."""
+    return str(value).strip().strip("'\"").strip()
+
+
 def is_remote_uri(location: str | Path) -> bool:
     """Return True when `location` points to cloud object storage (e.g. s3://)."""
-    return str(location).strip().lower().startswith(REMOTE_URI_PREFIXES)
+    return clean_env_str(location).lower().startswith(REMOTE_URI_PREFIXES)
 
 
 def join_lakehouse_path(base: str | Path, *parts: str) -> str:
     """Join table path segments cleanly for both local filesystems and S3 URIs."""
-    base_str = str(base).strip()
+    base_str = clean_env_str(base)
     if is_remote_uri(base_str):
         cleaned = "/".join(part.strip("/") for part in parts if part)
         return f"{base_str.rstrip('/')}/{cleaned}" if cleaned else base_str.rstrip("/")
@@ -121,7 +126,8 @@ class Settings(BaseSettings):
     aws_access_key_id: str = Field(default="")
     aws_secret_access_key: str = Field(default="")
     aws_endpoint_url: str = Field(default="")
-    aws_region: str = Field(default="us-east-1")
+    aws_region: str = Field(default="eu-west-2")
+    aws_virtual_hosted_style_request: bool = Field(default=False)
     aws_allow_http: bool = Field(default=False)
 
     # AI Analytics Copilot
@@ -135,12 +141,12 @@ class Settings(BaseSettings):
     @field_validator("delta_base_path", mode="before")
     @classmethod
     def _coerce_delta_base_path(cls, value: str | Path) -> str:
-        return str(value)
+        return clean_env_str(value)
 
     @field_validator("duckdb_memory_limit")
     @classmethod
     def _validate_memory_limit(cls, value: str) -> str:
-        cleaned = value.strip()
+        cleaned = clean_env_str(value)
         if not MEMORY_LIMIT_RE.match(cleaned):
             raise ValueError(
                 f"Invalid DUCKDB_MEMORY_LIMIT '{value}'. Expected e.g. '256MB' or '1GB'."
@@ -149,7 +155,11 @@ class Settings(BaseSettings):
 
     def cors_origin_list(self) -> list[str]:
         """Parse ALLOWED_ORIGINS; allow '*' only when ENV=development and unset."""
-        origins = [item.strip() for item in self.allowed_origins.split(",") if item.strip()]
+        origins = [
+            clean_env_str(item)
+            for item in self.allowed_origins.split(",")
+            if clean_env_str(item)
+        ]
         if origins:
             return origins
         if self.env.strip().lower() == "development":
@@ -157,17 +167,26 @@ class Settings(BaseSettings):
         return []
 
     def s3_storage_options(self) -> dict[str, str]:
-        """Build deltalake storage_options from env-injected S3/R2 credentials."""
-        options: dict[str, str] = {}
-        if self.aws_access_key_id.strip():
-            options["AWS_ACCESS_KEY_ID"] = self.aws_access_key_id.strip()
-        if self.aws_secret_access_key.strip():
-            options["AWS_SECRET_ACCESS_KEY"] = self.aws_secret_access_key.strip()
-        if self.aws_endpoint_url.strip():
-            options["AWS_ENDPOINT_URL"] = self.aws_endpoint_url.strip()
-        if self.aws_region.strip():
-            options["AWS_REGION"] = self.aws_region.strip()
-        if self.aws_allow_http or self.aws_endpoint_url.strip().lower().startswith("http://"):
+        """Build sanitized deltalake storage_options when DELTA_BASE_PATH is s3://."""
+        if not clean_env_str(self.delta_base_path).lower().startswith("s3://"):
+            return {}
+
+        options: dict[str, str] = {
+            "AWS_REGION": clean_env_str(self.aws_region) or "eu-west-2",
+            "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": (
+                "true" if self.aws_virtual_hosted_style_request else "false"
+            ),
+            "AWS_EC2_METADATA_DISABLED": "true",
+            "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
+        }
+        if access_key := clean_env_str(self.aws_access_key_id):
+            options["AWS_ACCESS_KEY_ID"] = access_key
+        if secret_key := clean_env_str(self.aws_secret_access_key):
+            options["AWS_SECRET_ACCESS_KEY"] = secret_key
+        endpoint = clean_env_str(self.aws_endpoint_url).rstrip("/")
+        if endpoint:
+            options["AWS_ENDPOINT_URL"] = endpoint
+        if self.aws_allow_http or endpoint.lower().startswith("http://"):
             options["AWS_ALLOW_HTTP"] = "true"
         return options
 

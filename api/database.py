@@ -15,6 +15,7 @@ from deltalake import DeltaTable
 
 from api.config import (
     Settings,
+    clean_env_str,
     get_process_rss_mb,
     is_remote_uri,
     join_lakehouse_path,
@@ -166,7 +167,7 @@ class LakehouseRepository:
         settings: Settings | None = None,
     ) -> None:
         self.settings = settings
-        self.delta_base_path = str(delta_base_path)
+        self.delta_base_path = clean_env_str(delta_base_path)
         self.gold_metrics_path = join_lakehouse_path(self.delta_base_path, "gold", "metrics")
         self.quarantine_path = join_lakehouse_path(self.delta_base_path, "quarantine")
         self.memory_limit = settings.duckdb_memory_limit if settings else "256MB"
@@ -194,12 +195,17 @@ class LakehouseRepository:
             return False
 
         try:
-            storage_opts = self._storage_options or None
+            storage_opts = (
+                (self._storage_options or None) if is_remote_uri(location) else None
+            )
             dt = DeltaTable(location, storage_options=storage_opts)
             arrow_dataset = dt.to_pyarrow_dataset()
             con.register(table_name, arrow_dataset)
             return True
-        except Exception as exc:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:
+            # Catch both Python errors and PyO3 Rust panics (e.g. InvalidUri) gracefully.
             logger.warning(
                 "Could not open Delta table '%s' via delta-rs (%s): %s",
                 table_name,
