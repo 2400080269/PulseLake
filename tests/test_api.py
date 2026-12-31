@@ -12,8 +12,8 @@ import pytest
 from deltalake import write_deltalake
 from fastapi.testclient import TestClient
 
-from api.config import Settings
-from api.database import UnsafeSQLError, validate_readonly_sql
+from api.config import Settings, join_lakehouse_path
+from api.database import LakehouseRepository, UnsafeSQLError, validate_readonly_sql
 from api.main import create_app
 
 
@@ -74,7 +74,7 @@ def _seed_delta_tables(delta_base: Path) -> None:
 
 
 def test_endpoints_handle_missing_tables_gracefully(tmp_path: Path) -> None:
-    app = create_app(Settings(delta_base_path=tmp_path))
+    app = create_app(Settings(_env_file=None, delta_base_path=tmp_path))
     client = TestClient(app)
 
     health = client.get("/health")
@@ -83,6 +83,8 @@ def test_endpoints_handle_missing_tables_gracefully(tmp_path: Path) -> None:
     assert h_json["status"] == "ok"
     assert h_json["tables_available"] == {"gold_metrics": False, "quarantine": False}
     assert h_json["gold_rows"] == 0
+    assert h_json["environment"] == "development"
+    assert h_json["memory_rss_mb"] > 0
 
     overview = client.get("/api/metrics/overview")
     assert overview.status_code == 200
@@ -100,7 +102,7 @@ def test_endpoints_handle_missing_tables_gracefully(tmp_path: Path) -> None:
 
 def test_metrics_and_quarantine_endpoints_with_delta_data(tmp_path: Path) -> None:
     _seed_delta_tables(tmp_path)
-    app = create_app(Settings(delta_base_path=tmp_path))
+    app = create_app(Settings(_env_file=None, delta_base_path=tmp_path))
     client = TestClient(app)
 
     health = client.get("/health").json()
@@ -130,7 +132,9 @@ def test_metrics_and_quarantine_endpoints_with_delta_data(tmp_path: Path) -> Non
 
 def test_ai_copilot_rule_based_fallback(tmp_path: Path) -> None:
     _seed_delta_tables(tmp_path)
-    app = create_app(Settings(delta_base_path=tmp_path, ai_provider="fallback"))
+    app = create_app(
+        Settings(_env_file=None, delta_base_path=tmp_path, ai_provider="fallback")
+    )
     client = TestClient(app)
 
     for question in (
@@ -151,6 +155,7 @@ def test_ai_copilot_rule_based_fallback(tmp_path: Path) -> None:
 def test_ai_copilot_openrouter_path_mocked(tmp_path: Path) -> None:
     _seed_delta_tables(tmp_path)
     settings = Settings(
+        _env_file=None,
         delta_base_path=tmp_path,
         ai_provider="openrouter",
         openrouter_api_key="test-key",
@@ -216,3 +221,182 @@ def test_sql_safety_validator_blocks_unsafe_queries() -> None:
     for bad_sql in unsafe_queries:
         with pytest.raises(UnsafeSQLError):
             validate_readonly_sql(bad_sql)
+
+
+def test_duckdb_resource_limits_enforced(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        delta_base_path=tmp_path,
+        duckdb_memory_limit="256MB",
+        duckdb_threads=2,
+        duckdb_preserve_insertion_order=False,
+    )
+    repo = LakehouseRepository(delta_base_path=settings.delta_base_path, settings=settings)
+    con, _ = repo._connect()
+    try:
+        threads = con.execute("SELECT current_setting('threads')").fetchone()[0]
+        preserve = con.execute("SELECT current_setting('preserve_insertion_order')").fetchone()[0]
+        mem_limit = con.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+        assert int(threads) == 2
+        assert bool(preserve) is False
+        assert "MiB" in str(mem_limit) or "MB" in str(mem_limit)
+    finally:
+        con.close()
+
+
+def test_s3_uri_and_unreachable_delta_degrade_gracefully() -> None:
+    settings = Settings(
+        _env_file=None,
+        env="production",
+        delta_base_path="s3://pulselake-bucket/delta",
+        aws_access_key_id="demo-key",
+        aws_secret_access_key="demo-secret",
+        aws_endpoint_url="https://demo.r2.cloudflarestorage.com",
+        aws_region="auto",
+    )
+    assert join_lakehouse_path(settings.delta_base_path, "gold", "metrics") == (
+        "s3://pulselake-bucket/delta/gold/metrics"
+    )
+    opts = settings.s3_storage_options()
+    assert opts["AWS_ACCESS_KEY_ID"] == "demo-key"
+    assert opts["AWS_ENDPOINT_URL"] == "https://demo.r2.cloudflarestorage.com"
+
+    with patch("api.database.DeltaTable", side_effect=OSError("S3 unreachable")):
+        app = create_app(settings)
+        client = TestClient(app)
+
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["tables_available"] == {"gold_metrics": False, "quarantine": False}
+        assert health.json()["environment"] == "production"
+
+        assert client.get("/api/metrics/overview").status_code == 200
+        assert client.get("/api/metrics/categories").status_code == 200
+        assert client.get("/api/quality/quarantine").status_code == 200
+        assert client.post("/api/ai/ask", json={"question": "Top categories?"}).status_code == 200
+
+
+def test_strict_cors_production_vs_development(tmp_path: Path) -> None:
+    prod_default = Settings(_env_file=None, env="production", delta_base_path=tmp_path)
+    assert prod_default.cors_origin_list() == []
+
+    prod_explicit = Settings(
+        _env_file=None,
+        env="production",
+        allowed_origins="https://pulselake.streamlit.app, https://admin.pulselake.io",
+        delta_base_path=tmp_path,
+    )
+    assert prod_explicit.cors_origin_list() == [
+        "https://pulselake.streamlit.app",
+        "https://admin.pulselake.io",
+    ]
+    app = create_app(prod_explicit)
+    client = TestClient(app)
+
+    allowed = client.options(
+        "/health",
+        headers={
+            "Origin": "https://pulselake.streamlit.app",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert allowed.headers.get("access-control-allow-origin") == "https://pulselake.streamlit.app"
+
+    blocked_origin = client.options(
+        "/health",
+        headers={
+            "Origin": "https://evil.example.com",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert "access-control-allow-origin" not in blocked_origin.headers
+
+    blocked_method = client.options(
+        "/health",
+        headers={
+            "Origin": "https://pulselake.streamlit.app",
+            "Access-Control-Request-Method": "DELETE",
+        },
+    )
+    assert blocked_method.status_code == 400
+
+    dev_default = Settings(_env_file=None, env="development", delta_base_path=tmp_path)
+    assert dev_default.cors_origin_list() == ["*"]
+
+
+def test_poison_pill_dlq_isolation_and_schema_drift(tmp_path: Path) -> None:
+    _seed_delta_tables(tmp_path)
+    now = datetime(2026, 12, 28, 12, 15, 0, tzinfo=UTC)
+
+    poison_records = pa.table(
+        {
+            "event_id": pa.array(
+                [None, "evt-neg-amt", "evt-bad-ts", "evt-drift"],
+                type=pa.string(),
+            ),
+            "session_id": pa.array(["s-null", "s-neg", "s-ts", "s-drift"], type=pa.string()),
+            "user_id": pa.array(["u1", "u2", "u3", "u4"], type=pa.string()),
+            "event_type": pa.array(
+                ["purchase", "purchase", "checkout", "purchase"],
+                type=pa.string(),
+            ),
+            "product_id": pa.array(["PROD-1", "PROD-2", "PROD-3", "PROD-4"], type=pa.string()),
+            "category": pa.array(["Electronics", "Fashion", "Books", "Sports"], type=pa.string()),
+            "price": pa.array([49.99, -99.5, 19.99, 75.0], type=pa.float64()),
+            "quantity": pa.array([1, 1, 1, 1], type=pa.int32()),
+            "country": pa.array(["US", "US", "GB", "IN"], type=pa.string()),
+            "device": pa.array(["mobile", "desktop", "mobile", "tablet"], type=pa.string()),
+            "event_timestamp": pa.array(
+                [now.isoformat(), now.isoformat(), "not-a-timestamp", now.isoformat()],
+                type=pa.string(),
+            ),
+            "raw_payload": pa.array(
+                [
+                    '{"event_id":null}',
+                    '{"price":-99.5}',
+                    '{"event_timestamp":"not-a-timestamp"}',
+                    '{"event_id":"evt-drift","extra_col":"unexpected_schema_drift"}',
+                ],
+                type=pa.string(),
+            ),
+            "failure_reason": pa.array(
+                [
+                    "missing_event_id",
+                    "non_positive_price",
+                    "invalid_event_timestamp",
+                    "schema_drift",
+                ],
+                type=pa.string(),
+            ),
+            "ingestion_timestamp": pa.array(
+                [now, now, now, now],
+                type=pa.timestamp("us", tz="UTC"),
+            ),
+            "quarantined_at": pa.array([now, now, now, now], type=pa.timestamp("us", tz="UTC")),
+        }
+    )
+    write_deltalake(str(tmp_path / "quarantine"), poison_records, mode="append")
+
+    app = create_app(Settings(_env_file=None, delta_base_path=tmp_path))
+    client = TestClient(app)
+
+    overview = client.get("/api/metrics/overview")
+    assert overview.status_code == 200
+    assert overview.json()["live_revenue"] == pytest.approx(2370.0)
+    assert overview.json()["quarantined_records"] == 7
+
+    quarantine = client.get("/api/quality/quarantine?limit=10")
+    assert quarantine.status_code == 200
+    q_json = quarantine.json()
+    assert q_json["total_quarantined"] == 7
+    reasons = {item["failure_reason"] for item in q_json["failure_breakdown"]}
+    assert {
+        "missing_event_id",
+        "non_positive_price",
+        "invalid_event_timestamp",
+        "schema_drift",
+    }.issubset(reasons)
+    assert any(
+        "unexpected_schema_drift" in (r["raw_payload"] or "")
+        for r in q_json["recent_records"]
+    )

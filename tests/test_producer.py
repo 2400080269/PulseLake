@@ -228,3 +228,37 @@ def test_main_local_file_cli(tmp_path: Path) -> None:
     lines = out_file.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 15
     assert all(tuple(json.loads(line).keys()) == EVENT_SCHEMA_FIELDS for line in lines)
+
+
+def test_poison_pill_and_schema_drift_serialization(tmp_path: Path) -> None:
+    out_file = tmp_path / "poison_events.jsonl"
+    sink = LocalJsonlSink(out_file)
+    gen = EcommerceEventGenerator(anomaly_rate=0.0, seed=10, clock=lambda: FIXED_NOW)
+
+    valid_event = gen.next_event()
+    poison_null_id = {**valid_event, "event_id": None}
+    poison_negative_price = {**valid_event, "event_id": "evt-neg", "price": -42.5}
+    poison_bad_ts = {**valid_event, "event_id": "evt-ts", "event_timestamp": "not-iso-ts"}
+    poison_schema_drift = {
+        **valid_event,
+        "event_id": "evt-drift",
+        "unexpected_nested": {"coupon": "BAD50"},
+    }
+
+    for payload in (
+        valid_event,
+        poison_null_id,
+        poison_negative_price,
+        poison_bad_ts,
+        poison_schema_drift,
+    ):
+        sink.send(payload)
+    sink.close()
+
+    rows = [json.loads(line) for line in out_file.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 5
+    assert rows[0]["event_id"] == valid_event["event_id"]
+    assert rows[1]["event_id"] is None
+    assert rows[2]["price"] == -42.5
+    assert rows[3]["event_timestamp"] == "not-iso-ts"
+    assert "unexpected_nested" in rows[4]
