@@ -77,6 +77,10 @@ def test_endpoints_handle_missing_tables_gracefully(tmp_path: Path) -> None:
     app = create_app(Settings(_env_file=None, delta_base_path=tmp_path))
     client = TestClient(app)
 
+    root = client.get("/", follow_redirects=False)
+    assert root.status_code == 307
+    assert root.headers["location"] == "/docs"
+
     health = client.get("/health")
     assert health.status_code == 200
     h_json = health.json()
