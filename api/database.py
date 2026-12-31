@@ -200,7 +200,7 @@ class LakehouseRepository:
                 (self._storage_options or None) if is_remote_uri(location) else None
             )
             opts_view = storage_opts or {}
-            logger.warning(
+            logger.debug(
                 "Opening DeltaTable uri=%r keys=%s aws_env_keys=%s endpoint=%r region=%r "
                 "virtual_hosted=%r access_key_len=%d secret_key_len=%d",
                 location,

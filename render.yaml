@@ -9,7 +9,7 @@ services:
       - key: ENV
         value: production
       - key: DELTA_BASE_PATH
-        value: s3://pulselake-lakehouse/delta
+        sync: false
       - key: ALLOWED_ORIGINS
         value: https://pulselake.streamlit.app
       - key: DUCKDB_MEMORY_LIMIT
@@ -19,7 +19,7 @@ services:
       - key: DUCKDB_PRESERVE_INSERTION_ORDER
         value: "false"
       - key: AWS_REGION
-        value: eu-west-2
+        sync: false
       - key: AWS_ENDPOINT_URL
         sync: false
       - key: AWS_ACCESS_KEY_ID
