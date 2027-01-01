@@ -11,7 +11,7 @@ services:
       - key: DELTA_BASE_PATH
         sync: false
       - key: ALLOWED_ORIGINS
-        value: https://pulselake.streamlit.app
+        value: "*"
       - key: DUCKDB_MEMORY_LIMIT
         value: 256MB
       - key: DUCKDB_THREADS
@@ -32,3 +32,18 @@ services:
         sync: false
       - key: OPENROUTER_API_KEY
         sync: false
+
+  - type: web
+    name: pulselake-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm install && npm run build
+    staticPublishPath: dist
+    pullRequestPreviewsEnabled: true
+    envVars:
+      - key: VITE_API_BASE_URL
+        value: https://pulselake-api.onrender.com
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html

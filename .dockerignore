@@ -19,6 +19,7 @@ scripts/
 producer/
 spark_jobs/
 dashboard/
+frontend/
 data/
 *.md
 docker-compose.yml
